@@ -1,0 +1,144 @@
+name: Build NeGSU APK
+
+# Runs on normal GitHub-hosted runners. The original SukiSU workflows needed a
+# private Forgejo server and a custom CI image, so they were moved to
+# .github/workflows-upstream and are not executed.
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "29.0.14206865"
+
+jobs:
+  ksud:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Android NDK
+        run: |
+          set -eux
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          set -eux
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ksud-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build ksud (arm64)
+        run: |
+          set -eux
+          source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
+          cargo build --target "$TRIPLE" --release --manifest-path ./userspace/ksud/Cargo.toml
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ksud-aarch64
+          path: target/aarch64-linux-android/release/ksud
+          if-no-files-found: error
+
+  manager:
+    needs: ksud
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Android NDK
+        run: |
+          set -eux
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ksud-aarch64
+          path: ksud-out
+
+      - name: Put ksud into the app
+        run: |
+          set -eux
+          mkdir -p manager/app/src/main/jniLibs/arm64-v8a
+          cp ksud-out/ksud manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+
+      # Signing key. The kernel only accepts a manager whose certificate matches
+      # KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH, so the key MUST stay the same
+      # between builds. Add repository secrets KEYSTORE (base64 of the .jks),
+      # KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD. Without them a throwaway
+      # key is generated: the APK installs, but its signature changes every run.
+      - name: Prepare signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KS_KEYPASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eu
+          cd manager
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > key.jks
+          else
+            echo "::warning::No KEYSTORE secret, using a throwaway key. The signature will differ on every build."
+            KS_PASS=negsu-temp-pass; KS_ALIAS=negsu; KS_KEYPASS=negsu-temp-pass
+            keytool -genkeypair -keystore key.jks -storepass "$KS_PASS" -keypass "$KS_KEYPASS" \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=NeGSU"
+          fi
+          {
+            echo "KEYSTORE_FILE=key.jks"
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$KS_ALIAS"
+            echo "KEY_PASSWORD=$KS_KEYPASS"
+          } >> gradle.properties
+          # Values the kernel needs (KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH)
+          keytool -exportcert -keystore key.jks -storepass "$KS_PASS" -alias "$KS_ALIAS" > /tmp/cert.der
+          size=$(printf '0x%x' "$(wc -c < /tmp/cert.der)")
+          hash=$(sha256sum /tmp/cert.der | cut -d' ' -f1)
+          echo "KSU_EXPECTED_SIZE=$size" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "KSU_EXPECTED_HASH=$hash" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Build APK
+        working-directory: manager
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Collect APK
+        run: |
+          set -eux
+          mkdir -p out
+          apk=$(ls manager/app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$apk" out/NeGSU.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NeGSU-apk
+          path: out/NeGSU.apk
+          if-no-files-found: error
