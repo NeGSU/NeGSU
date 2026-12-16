@@ -1,4 +1,4 @@
-package com.sukisu.nova.ai.api
+package com.negsu.app.ai.api
 
 import android.content.Context
 import android.net.Uri

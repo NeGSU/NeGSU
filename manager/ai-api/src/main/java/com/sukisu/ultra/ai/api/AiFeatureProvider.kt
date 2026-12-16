@@ -1,4 +1,4 @@
-package com.sukisu.nova.ai.api
+package com.negsu.app.ai.api
 
 import androidx.compose.runtime.Composable
 
@@ -33,7 +33,7 @@ interface AiFeatureProvider {
  */
 object AiFeatureBridge {
 
-    private const val PROVIDER_CLASS = "com.sukisu.nova.ai.AiFeatureProviderImpl"
+    private const val PROVIDER_CLASS = "com.negsu.app.ai.AiFeatureProviderImpl"
 
     private val provider: AiFeatureProvider? by lazy(LazyThreadSafetyMode.PUBLICATION) {
         runCatching {
