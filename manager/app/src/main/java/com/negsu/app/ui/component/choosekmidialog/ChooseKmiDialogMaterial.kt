@@ -73,7 +73,13 @@ fun ChooseKmiDialogMaterial(
             )
         },
         text = {
-            SegmentedColumn(
+            if (supportedKMIs.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.kmi_list_empty),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else SegmentedColumn(
                 content = supportedKMIs.map { kmi ->
                     {
                         SegmentedRadioItem(

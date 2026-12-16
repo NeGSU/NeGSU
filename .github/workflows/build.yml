@@ -3,6 +3,10 @@ name: Build NeGSU APK
 # Runs on normal GitHub-hosted runners. The original SukiSU workflows needed a
 # private Forgejo server and a custom CI image, so they were moved to
 # .github/workflows-upstream and are not executed.
+#
+# Pipeline: keys -> (lkm per KMI + ksuinit) -> ksud -> manager APK.
+# The *_kernelsu.ko files built here are embedded into ksud. ksud lists them as
+# the selectable KMIs in the app; without them the "Select KMI" dialog is empty.
 
 on:
   push:
@@ -11,9 +15,109 @@ on:
 
 env:
   NDK_VERSION: "29.0.14206865"
+  DDK_RELEASE: "20260828"
 
 jobs:
-  ksud:
+  # ---------------------------------------------------------------- signing key
+  # The kernel module only accepts a manager whose certificate matches
+  # KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH, so the LKMs and the APK must use the
+  # SAME key. Add repository secrets KEYSTORE (base64 of the .jks),
+  # KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD to keep it stable between
+  # builds. Without them a throwaway key is generated for this run only.
+  keys:
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE != '' }}
+    outputs:
+      size: ${{ steps.cert.outputs.size }}
+      hash: ${{ steps.cert.outputs.hash }}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Prepare signing key
+        id: cert
+        env:
+          KS_B64: ${{ secrets.KEYSTORE }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -eu
+          mkdir -p keyout
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > keyout/key.jks
+          else
+            echo "::warning::No KEYSTORE secret, using a throwaway key. The signature will differ on every build."
+            KS_PASS=negsu-temp-pass; KS_ALIAS=negsu
+            keytool -genkeypair -keystore keyout/key.jks -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=NeGSU"
+            echo "throwaway=1" > keyout/throwaway
+          fi
+          keytool -exportcert -keystore keyout/key.jks -storepass "$KS_PASS" -alias "$KS_ALIAS" > /tmp/cert.der
+          size=$(printf '0x%x' "$(wc -c < /tmp/cert.der)")
+          hash=$(sha256sum /tmp/cert.der | cut -d' ' -f1)
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          echo "KSU_EXPECTED_SIZE=$size" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "KSU_EXPECTED_HASH=$hash" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Only a generated throwaway key is shared through an artifact (1 day).
+      # A real key from secrets is never uploaded.
+      - uses: actions/upload-artifact@v4
+        if: env.HAS_KEYSTORE != 'true'
+        with:
+          name: throwaway-key
+          path: keyout/key.jks
+          retention-days: 1
+          if-no-files-found: error
+
+  # ------------------------------------------------- kernelsu.ko for each KMI
+  lkm:
+    needs: keys
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build kernelsu.ko
+        env:
+          KMI: ${{ matrix.kmi }}
+          EXPECTED_SIZE: ${{ needs.keys.outputs.size }}
+          EXPECTED_HASH: ${{ needs.keys.outputs.hash }}
+        run: |
+          set -eux
+          cd kernel
+          make -j"$(nproc)" CONFIG_KSU=m CONFIG_KPM=y CC=clang \
+            KSU_EXPECTED_SIZE="$EXPECTED_SIZE" KSU_EXPECTED_HASH="$EXPECTED_HASH"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp kernelsu.ko "$GITHUB_WORKSPACE/out/${KMI}_kernelsu.ko"
+          llvm-strip -d "$GITHUB_WORKSPACE/out/${KMI}_kernelsu.ko"
+          ls -la "$GITHUB_WORKSPACE/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: out/${{ matrix.kmi }}_kernelsu.ko
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ ksuinit
+  ksuinit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +137,66 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-linux-android
+
+      - name: Build ksuinit (arm64)
+        run: |
+          set -eux
+          source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
+          BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-aarch64-android.a"
+          test -f "$BUILTINS"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS"
+          cargo build --package ksuinit --target=aarch64-linux-android --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ksuinit-aarch64
+          path: target/aarch64-linux-android/release/ksuinit
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------- ksud
+  ksud:
+    needs: [lkm, ksuinit]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Android NDK
+        run: |
+          set -eux
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          set -eux
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-*
+          path: lkm-out
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ksuinit-aarch64
+          path: ksuinit-out
+
+      # ksud embeds everything in userspace/ksud/bin/aarch64 (rust-embed).
+      # list_supported_kmi() reads the *_kernelsu.ko names from there.
+      - name: Embed LKMs and ksuinit into ksud
+        run: |
+          set -eux
+          ls -la lkm-out
+          test "$(ls lkm-out/*_kernelsu.ko | wc -l)" -ge 1
+          cp lkm-out/*_kernelsu.ko userspace/ksud/bin/aarch64/
+          cp ksuinit-out/ksuinit userspace/ksud/bin/aarch64/ksuinit
+          ls -la userspace/ksud/bin/aarch64
 
       - uses: actions/cache@v4
         with:
@@ -54,9 +218,12 @@ jobs:
           path: target/aarch64-linux-android/release/ksud
           if-no-files-found: error
 
+  # ------------------------------------------------------------------ manager
   manager:
-    needs: ksud
+    needs: [keys, ksud]
     runs-on: ubuntu-latest
+    env:
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,11 +252,12 @@ jobs:
           mkdir -p manager/app/src/main/jniLibs/arm64-v8a
           cp ksud-out/ksud manager/app/src/main/jniLibs/arm64-v8a/libksud.so
 
-      # Signing key. The kernel only accepts a manager whose certificate matches
-      # KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH, so the key MUST stay the same
-      # between builds. Add repository secrets KEYSTORE (base64 of the .jks),
-      # KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD. Without them a throwaway
-      # key is generated: the APK installs, but its signature changes every run.
+      - uses: actions/download-artifact@v4
+        if: env.HAS_KEYSTORE != 'true'
+        with:
+          name: throwaway-key
+          path: manager
+
       - name: Prepare signing key
         env:
           KS_B64: ${{ secrets.KEYSTORE }}
@@ -102,23 +270,15 @@ jobs:
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > key.jks
           else
-            echo "::warning::No KEYSTORE secret, using a throwaway key. The signature will differ on every build."
             KS_PASS=negsu-temp-pass; KS_ALIAS=negsu; KS_KEYPASS=negsu-temp-pass
-            keytool -genkeypair -keystore key.jks -storepass "$KS_PASS" -keypass "$KS_KEYPASS" \
-              -alias "$KS_ALIAS" -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=NeGSU"
           fi
+          test -f key.jks
           {
             echo "KEYSTORE_FILE=key.jks"
             echo "KEYSTORE_PASSWORD=$KS_PASS"
             echo "KEY_ALIAS=$KS_ALIAS"
             echo "KEY_PASSWORD=$KS_KEYPASS"
           } >> gradle.properties
-          # Values the kernel needs (KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH)
-          keytool -exportcert -keystore key.jks -storepass "$KS_PASS" -alias "$KS_ALIAS" > /tmp/cert.der
-          size=$(printf '0x%x' "$(wc -c < /tmp/cert.der)")
-          hash=$(sha256sum /tmp/cert.der | cut -d' ' -f1)
-          echo "KSU_EXPECTED_SIZE=$size" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "KSU_EXPECTED_HASH=$hash" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: gradle/actions/setup-gradle@v4
         with:

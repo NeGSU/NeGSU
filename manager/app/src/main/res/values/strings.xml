@@ -147,11 +147,11 @@
     <string name="safe_mode_module_disabled">Module installation is disabled in safe mode</string>
     <string name="reboot_to_apply">Reboot to take effect</string>
     <string name="module_magisk_conflict">Modules are unavailable due to a conflict with Magisk!</string>
-    <string name="home_learn_kernelsu">Learn NeGSU</string>
-    <string name="home_learn_kernelsu_url">https://sukisu.org/guide/</string>
-    <string name="home_click_to_learn_kernelsu">Learn how to install NeGSU and use modules.</string>
+    <string name="home_learn_kernelsu">Source &amp; Credits</string>
+    <string name="home_learn_kernelsu_url">https://github.com/NeGSU/NeGSU</string>
+    <string name="home_click_to_learn_kernelsu">Source code, credits, and contributors.</string>
     <string name="home_support_title">Support Us</string>
-    <string name="home_support_content">NeGSU is, and always will be, free, and open source. However, you can show us that you care by making a donation.</string>
+    <string name="home_support_content">NeGSU is, and always will be, free and open source. Join our Telegram channel for updates and support.</string>
     <string name="about_contributors">Main contributors</string>
     <string name="about_contributors_hint">Drag to explore, pinch to zoom, tap an avatar to open the profile.</string>
     <string name="about_wordmark_hint">Every letter is a contributor\'s name. Pinch to zoom in.</string>
@@ -1757,4 +1757,5 @@
     <string name="builtin_zygisk_opt_custom_linker_summary">Load modules with the built-in ELF loader so they never enter the system linker\'s solist. Falls back to the system linker if a module cannot be loaded.</string>
     <string name="builtin_zygisk_opt_lsplt">Use LSPLT for PLT hooks</string>
     <string name="builtin_zygisk_opt_lsplt_summary">Off uses ByteHook, on uses LSPLT.</string>
+    <string name="kmi_list_empty">This build has no embedded kernel modules (*_kernelsu.ko), so no KMI can be listed. Rebuild the app with the updated workflow.</string>
 </resources>

@@ -24,6 +24,7 @@ import com.negsu.app.R
 import com.negsu.app.ui.util.getCurrentKmi
 import com.negsu.app.ui.util.getSupportedKmis
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.CheckboxLocation
@@ -53,6 +54,12 @@ fun ChooseKmiDialogMiuix(
         insideMargin = DpSize(0.dp, 24.dp),
         content = {
             Column(modifier = Modifier.heightIn(max = 500.dp)) {
+                if (supportedKMIs.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.kmi_list_empty),
+                        modifier = Modifier.padding(horizontal = 30.dp, vertical = 16.dp)
+                    )
+                }
                 LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
                     items(supportedKMIs) { kmi ->
                         CheckboxPreference(
